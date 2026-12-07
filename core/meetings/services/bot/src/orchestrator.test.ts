@@ -300,6 +300,52 @@ async function main(): Promise<void> {
     check('join-error: events conform', allConform(lc.events));
   }
 
+  // ── join throws a selector miss → bounded selector_not_found code + validated label bitmask only ──
+  {
+    const throwing = (message: string): JoinDriver => ({
+      async join() { throw new Error(message); },
+      lastSignals() { return { detail: `Error: ${message}`, reachedLobby: false }; },
+      onRemoval() { return () => {}; }, async leave() {}, async withdraw() {},
+    });
+    const secret = 'SYNTH_SELECTOR_SECRET_4634 https://meet.google.com/abc-defg-hij';
+    const cases: Array<[string, string, string]> = [
+      ['valid mask', `code=selector_not_found step=name_entry candidate_count=2 label_mask=24 label_other=1 ${secret}`,
+        'capture failed (stage=joining code=selector_not_found label_mask=24)'],
+      ['out-of-range mask', `code=selector_not_found label_mask=9999999999999 ${secret}`,
+        'capture failed (stage=joining code=selector_not_found)'],
+      ['negative mask', `code=selector_not_found label_mask=-1 ${secret}`,
+        'capture failed (stage=joining code=selector_not_found)'],
+    ];
+    for (const [name, message, expected] of cases) {
+      const lc = recordingSink();
+      const res = await createOrchestrator(inv(), { lifecycle: lc, join: throwing(message), pipeline: noopPipeline(), acts: noopActs(), aloneness: noopAloneness() }).run();
+      const terminal = last(lc.events);
+      check(`selector-miss (${name}): failed / join_failure`, res.status === 'failed' && terminal.completion_reason === 'join_failure');
+      check(`selector-miss (${name}): bounded terminal reason`, terminal.reason === expected, String(terminal.reason));
+      check(`selector-miss (${name}): join_evidence.detail matches`, terminal.join_evidence?.detail === expected, JSON.stringify(terminal.join_evidence));
+      const all = JSON.stringify(lc.events);
+      check(`selector-miss (${name}): no injected text in any event`,
+        !/SYNTH_SELECTOR_SECRET_4634|abc-defg-hij|https:|step=name_entry|candidate_count/.test(all), all);
+      check(`selector-miss (${name}): events conform`, allConform(lc.events));
+    }
+  }
+
+  // ── Meet refused the knock → join_refused, never the platform text ──
+  {
+    const lc = recordingSink();
+    const detail = 'google_meet_join_refused: Google Meet refused the join on 3 of 3 knocks (SYNTH_CANARY https://meet.google.com/abc-defg-hij)';
+    const join: JoinDriver = {
+      async join() { return { outcome: 'rejected', reason: detail, signals: { detail, reachedLobby: false } }; },
+      onRemoval() { return () => {}; }, async leave() {}, async withdraw() {},
+    };
+    const res = await createOrchestrator(inv(), { lifecycle: lc, join, pipeline: noopPipeline(), acts: noopActs(), aloneness: noopAloneness() }).run();
+    check('join-refused: failed', res.status === 'failed');
+    check('join-refused: bounded join_refused code',
+      last(lc.events).reason === 'capture failed (stage=joining code=join_refused)', String(last(lc.events).reason));
+    check('join-refused: no platform text in any event', !/SYNTH_CANARY|abc-defg-hij/.test(JSON.stringify(lc.events)));
+    check('join-refused: events conform', allConform(lc.events));
+  }
+
   // ── admission rejected → failed(awaiting_admission/awaiting_admission_rejected) ──
   {
     const lc = recordingSink();

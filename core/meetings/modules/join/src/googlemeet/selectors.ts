@@ -466,6 +466,15 @@ export const googleMicrophoneButtonSelectors: string[] = [
   'button[aria-label*="Turn on microphone"]'
 ];
 
+// Pre-join guest step: some lobbies show a "Continue as guest" button before the
+// name field renders. English-only by design — the UI locale is pinned (#856).
+// Pressed at most once per page (join.ts); bit 3 of googleLobbyLabelVocabulary
+// records it in selector-miss diagnostics.
+export const googleContinueAsGuestSelectors: string[] = [
+  'button:has-text("Continue as guest")',
+  '[role="button"]:has-text("Continue as guest")',
+];
+
 // Name input — locale-agnostic FIRST. `aria-label="Your name"` is English-only,
 // so the non-English lobby (Hungarian: "A neved") never matched and the bot
 // could not fill its name. The lobby has exactly one editable text input, so
