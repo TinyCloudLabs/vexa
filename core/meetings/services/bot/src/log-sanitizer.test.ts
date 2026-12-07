@@ -16,6 +16,7 @@ const script = `
   console.warn(JSON.stringify({level:'warn',event:'admission.failed',platform:'google_meet',step:'admission',error_code:'admission_unconfirmed',lobby_reached:true,html_lang:'en',navigator_language:'en-US',message:'SYNTH_ADMISSION_PAGE_660'}));
   console.log(JSON.stringify({ts:'2026-11-04T00:00:00.000Z',level:'warn',event:'join.refused',platform:'google_meet',error_code:'join_refused',refused_call:'resolve_meeting_space',attempt:1,attempts_max:3,evidence:'SYNTH_REFUSAL_TEXT_661',url:'https://meet.google.com/abc-defg-hij'}));
   console.log(JSON.stringify({level:'warn',event:'join.refused',platform:'google_meet',error_code:'join_refused',refused_call:'SYNTH_CALL_662',attempt:2,attempts_max:3}));
+  console.log(JSON.stringify({level:'info', event:'join.guest_step', platform:'google_meet', success:true, selector:'SYNTH_GUEST_SEL', msg:'SYNTH_GUEST_MSG', label:'SYNTH_GUEST_LBL', url:'https://meet.google.com/abc-defg-hij'}));
   console.info(JSON.stringify({level:'info', event:'capture_signal.tape_started', frames:8}));
   console.warn({level:'warn', event:'capture_signal.tape_upload_failed', error_code:'upload_failed', attempts:3});
   console.log('SYNTH_NAME_592', {text:'SYNTH_TRANSCRIPT_592'});
@@ -65,6 +66,12 @@ assert.deepEqual(JSON.parse(missLine), {
 });
 for (const canary of ['SYNTH_NAME_652','SYNTH_LABEL_653','SYNTH_DOM_654','SYNTH_PATH_655','SYNTH_STEP_656','SYNTH_SET_657','SYNTH_MASK_658','SYNTH_LOBBY_659','SYNTH_LABELTEXT_663','SYNTH_LMASK_664','SYNTH_LOTHER_665']) {
   assert.equal(output.includes(canary), false, `selector diagnostics leaked ${canary}`);
+}
+const guestLine = output.split('\n').find((line) => line.includes('"event":"join.guest_step"'));
+assert.ok(guestLine, 'the guest-step event must survive the process sanitizer');
+assert.deepEqual(JSON.parse(guestLine), { level:'info', event:'join.guest_step', platform:'google_meet', success:true });
+for (const canary of ['SYNTH_GUEST_SEL', 'SYNTH_GUEST_MSG', 'SYNTH_GUEST_LBL']) {
+  assert.equal(output.includes(canary), false, `guest-step event leaked ${canary}`);
 }
 const terminalLine = output.split('\n').find((line) => line.includes('"event":"admission.failed"'));
 assert.ok(terminalLine, 'terminal admission reason must survive the process sanitizer');
