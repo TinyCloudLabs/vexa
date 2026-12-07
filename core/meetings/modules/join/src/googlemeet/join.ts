@@ -405,6 +405,9 @@ export async function joinGoogleMeeting(
   // Before navigating: Meet can refuse the join during the lobby load or on the click, and
   // answers on the network first (refusal.ts). Every lobby wait below stops on that refusal.
   watchGoogleJoinRefusal(page);
+  // Each navigation loads a fresh pre-join document, so a re-knock after a
+  // Meet refusal gets its own single press if the guest step appears again.
+  pressedGuestStep.delete(page);
   const refused = (stage: string) => () => throwIfGoogleJoinRefused(page, stage);
   const navUrl = withPinnedMeetLocale(meetingUrl, resolveBotUiLocale());
   signal?.throwIfAborted();
