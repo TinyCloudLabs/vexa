@@ -103,8 +103,33 @@ function normalizeJoin(r: JoinOutcome | JoinResult): JoinResult {
 /** Terminal lifecycle fields cross a durable, user-readable boundary.  Driver exceptions and
  * platform messages can contain credentials, URLs, storage paths, or transcript text, so this
  * boundary carries only an allowlisted stage/code vocabulary. */
-function terminalDetail(stage: 'joining' | 'awaiting_admission' | 'active', code: string): string {
-  return `capture failed (stage=${stage} code=${code})`;
+function terminalDetail(stage: 'joining' | 'awaiting_admission' | 'active', code: string, labelMask?: number): string {
+  const mask = labelMask === undefined ? '' : ` label_mask=${labelMask}`;
+  return `capture failed (stage=${stage} code=${code}${mask})`;
+}
+
+/** Largest lobby label bitmask @vexa/join can report (a 30-entry vocabulary). */
+const MAX_LABEL_MASK = 0x3fffffff;
+
+/** Terminal detail for a raw throw out of the join. Driver text is only CLASSIFIED here: a selector
+ *  miss keeps its static code and, when it parses as a bounded integer, the lobby label bitmask;
+ *  everything else is `join_exception`. No driver text is copied. */
+function joiningCatchDetail(error: unknown, signalDetail?: string): string {
+  const raw = typeof signalDetail === 'string' ? signalDetail : error instanceof Error ? error.message : '';
+  if (!/\bcode=selector_not_found\b/.test(raw)) return terminalDetail('joining', 'join_exception');
+  const m = /\blabel_mask=(\d+)\b/.exec(raw);
+  const n = m ? Number(m[1]) : NaN;
+  const valid = Number.isSafeInteger(n) && n >= 0 && n <= MAX_LABEL_MASK;
+  return terminalDetail('joining', 'selector_not_found', valid ? n : undefined);
+}
+
+/** Terminal code for a non-admitted verdict. A Google Meet refusal of the knock itself
+ *  (@vexa/join GOOGLE_JOIN_REFUSED) is a platform refusal, not a host rejection. */
+function rejectedJoinCode(outcome: Exclude<JoinOutcome, 'admitted'>, signalDetail?: string): string {
+  if (outcome === 'rejected' && typeof signalDetail === 'string' && signalDetail.startsWith('google_meet_join_refused:')) {
+    return 'join_refused';
+  }
+  return `join_${outcome}`;
 }
 
 /**
@@ -581,10 +606,11 @@ export function createOrchestrator(inv: Invocation, deps: OrchestratorDeps) {
       // A raw throw out of the join (browser crash, navigation error, an unrecognised platform).
       // The driver parked its measurements before re-raising, so even this path is evidenced —
       // typically as `navigation_failure` (system_fault) off the transport marker in the message.
-      const crashDetail = terminalDetail('joining', 'join_exception');
+      const crashSignals = driverSignals(deps.join);
+      const crashDetail = joiningCatchDetail(e, crashSignals?.detail);
       await emit('failed', {
         failure_stage: 'joining', completion_reason: 'join_failure', reason: crashDetail, exit_code: 1,
-        ...joinEvidenceFor('error', 'joining', driverSignals(deps.join), crashDetail),
+        ...joinEvidenceFor('error', 'joining', crashSignals, crashDetail),
       });
       return { exitCode: 1, status: 'failed', completionReason: 'join_failure' };
     }
@@ -593,7 +619,7 @@ export function createOrchestrator(inv: Invocation, deps: OrchestratorDeps) {
       unsubscribe();
       // ALWAYS stamp a terminal reason, but only from the closed stage/code vocabulary. A driver's
       // message may contain arbitrary platform text and must not become durable meeting state.
-      const reasonText = terminalDetail(reachedLobby ? 'awaiting_admission' : 'joining', `join_${outcome}`);
+      const reasonText = terminalDetail(reachedLobby ? 'awaiting_admission' : 'joining', rejectedJoinCode(outcome, joinSignals?.detail));
       // The stage is DERIVED from where the bot actually got to, not stamped `awaiting_admission`
       // regardless (which it used to be, and which claims a lobby the bot may never have seen). The
       // control plane re-derives it server-side anyway (FM-003), so a truthful payload simply stops

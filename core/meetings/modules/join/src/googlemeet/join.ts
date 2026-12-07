@@ -2,6 +2,7 @@ import { Page, ElementHandle } from "playwright";
 import { log, logJSON, randomDelay, callJoiningCallback } from "../_host";
 import { BotConfig } from "../_host";
 import {
+  googleContinueAsGuestSelectors,
   googleNameInputSelectors,
   googleJoinButtonSelectors,
   googleMicrophoneButtonSelectors,
@@ -177,6 +178,36 @@ async function firstVisibleSelector(
   return null;
 }
 
+/** Pages whose "Continue as guest" step was already pressed (at most once per page). */
+const pressedGuestStep = new WeakSet<Page>();
+
+/**
+ * Pre-join guest step: some lobbies show "Continue as guest" before the name
+ * field renders. Press it at most once per page — the page is marked BEFORE the
+ * click, so a failed click is never retried in a tight loop. Returns true only
+ * when the press succeeded. Logs carry fixed text only: no selector, page text,
+ * URL, or exception text.
+ */
+export async function pressContinueAsGuestIfPresent(
+  page: Page,
+  click: (handle: ElementHandle<Element>, label: string) => Promise<void>
+): Promise<boolean> {
+  if (pressedGuestStep.has(page)) return false;
+  const hit = await firstVisibleSelector(page, googleContinueAsGuestSelectors);
+  if (!hit) return false;
+  pressedGuestStep.add(page);
+  try {
+    await click(hit.handle, "continue_as_guest");
+  } catch {
+    logJSON({ level: "warn", event: "join.guest_step", platform: "google_meet", success: false });
+    log("«Continue as guest» press failed; continuing the name-field wait.");
+    return false;
+  }
+  logJSON({ level: "info", event: "join.guest_step", platform: "google_meet", success: true });
+  log("Pressed «Continue as guest» on the pre-join guest step.");
+  return true;
+}
+
 /** True when the page really is in the pinned English UI: navigator.language en-US and <html lang> English. */
 export function isEnglishUiLocale(ctx: { html_lang: string; navigator_language: string }): boolean {
   return ctx.navigator_language === "en-US" && /^en(-|$)/.test(ctx.html_lang);
@@ -241,6 +272,8 @@ export async function describeSelectorMiss(
  * A total miss throws with static step/selector codes, counts, observed locale,
  * and the caller's confirmed-lobby state, without page text. `guard` runs before
  * every poll and ends the wait by throwing (Meet refusing the join, refusal.ts).
+ * `recordButtonsOnMiss` adds the lobby scan's button count and label bitmask
+ * (never label text) to a total-miss diagnostic.
  */
 export async function waitForAnySelector(
   page: Page,
@@ -249,7 +282,8 @@ export async function waitForAnySelector(
   label: string,
   signal?: AbortSignal,
   lobbyReached = false,
-  guard?: () => Promise<void>
+  guard?: () => Promise<void>,
+  recordButtonsOnMiss = false
 ): Promise<{ handle: ElementHandle<Element>; selector: string }> {
   const started = Date.now();
   do {
@@ -263,7 +297,18 @@ export async function waitForAnySelector(
     await page.waitForTimeout(SELECTOR_POLL_MS);
   } while (Date.now() - started < timeoutMs);
 
-  throw new Error(await describeSelectorMiss(page, selectors, timeoutMs, label, null, lobbyReached));
+  let candidateCount: number | null = null;
+  let labels: { mask: number; other: number } | null = null;
+  if (recordButtonsOnMiss) {
+    try {
+      // Counts and the vocabulary bitmask only; the scan's element handle is disposed, never clicked.
+      const scan = await scanLobbyPrimaryCta(page);
+      if (scan.handle) { try { await scan.handle.dispose(); } catch { /* best-effort */ } }
+      candidateCount = scan.candidate_count;
+      labels = { mask: scan.label_mask, other: scan.label_other };
+    } catch { /* diagnostic only — the miss below is still reported */ }
+  }
+  throw new Error(await describeSelectorMiss(page, selectors, timeoutMs, label, candidateCount, lobbyReached, labels));
 }
 
 /**
@@ -360,6 +405,9 @@ export async function joinGoogleMeeting(
   // Before navigating: Meet can refuse the join during the lobby load or on the click, and
   // answers on the network first (refusal.ts). Every lobby wait below stops on that refusal.
   watchGoogleJoinRefusal(page);
+  // Each navigation loads a fresh pre-join document, so a re-knock after a
+  // Meet refusal gets its own single press if the guest step appears again.
+  pressedGuestStep.delete(page);
   const refused = (stage: string) => () => throwIfGoogleJoinRefused(page, stage);
   const navUrl = withPinnedMeetLocale(meetingUrl, resolveBotUiLocale());
   signal?.throwIfAborted();
@@ -511,6 +559,9 @@ export async function joinGoogleMeeting(
     // Anonymous flow: enter bot name and ask to join
     log("Attempting to find name input field...");
 
+    // Some lobbies put a "Continue as guest" step before the name field. The refusal
+    // check runs first, so a refused join aborts before anything is clicked.
+    const refusedAtName = refused("lobby, name input");
     const { handle: nameHandle, selector: nameFieldSelector } = await waitForAnySelector(
       page,
       googleNameInputSelectors,
@@ -518,7 +569,11 @@ export async function joinGoogleMeeting(
       "name input",
       signal,
       false,
-      refused("lobby, name input")
+      async () => {
+        await refusedAtName();
+        await pressContinueAsGuestIfPresent(page, clickHandle);
+      },
+      true
     );
     log("Name input field found.");
 
