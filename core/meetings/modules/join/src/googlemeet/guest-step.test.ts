@@ -208,6 +208,35 @@ const guestGuard = (page: any, click: (h: any, l: string) => Promise<void>) =>
     check('…and never presses the guest step', clicked.length === 0, `clicked=${clicked}`);
   }
 
+  console.log('\n=== 7. Re-knock navigation resets the per-page guest-step guard ===');
+  {
+    logs.length = 0;
+    let guestClicks = 0;
+    let refusedOnCall = false;
+    const retryPage: any = mockPage({ visible: new Set([GUEST]) });
+    retryPage.goto = async () => { refusedOnCall = false; };
+    retryPage.bringToFront = async () => {};
+    retryPage.locator = (sel: string) => ({
+      first: () => ({
+        isVisible: async () => sel === GUEST || (refusedOnCall && sel === googleJoinRefusedIndicators[0]),
+        elementHandle: async () => ({
+          click: async () => {
+            if (sel === GUEST) {
+              guestClicks++;
+              refusedOnCall = true;
+            }
+          },
+          dispose: async () => {},
+        }),
+      }),
+    });
+    const cfg = { platform: 'google_meet', uiInteractionMode: 'synthetic' } as any;
+    const err1 = await joinGoogleMeeting(retryPage, 'https://meet.google.com/abc-defg-hij', 'Vexa Bot', cfg).then(() => null, (e: unknown) => e);
+    check('first navigation pressed guest step once before refusal', (err1 as any)?.name === 'GoogleJoinRefusedError' && guestClicks === 1, `clicks=${guestClicks}`);
+    const err2 = await joinGoogleMeeting(retryPage, 'https://meet.google.com/abc-defg-hij', 'Vexa Bot', cfg).then(() => null, (e: unknown) => e);
+    check('second navigation on same Page resets guard and presses once again', (err2 as any)?.name === 'GoogleJoinRefusedError' && guestClicks === 2, `clicks=${guestClicks}`);
+  }
+
   console.log = realLog;
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);
