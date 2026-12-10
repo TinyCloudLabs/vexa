@@ -6,7 +6,7 @@ const EVENTS: Record<string, true> = {
   'capture_signal.tape_upload_skipped': true, 'capture_signal.cap_invalid': true,
   transcription_retry: true, transcription_failed: true, transcript_publish_drain_timeout: true,
   'join.lobby_locale': true, 'join.selector_miss': true, 'join.name_entry': true, 'join.gemini_notice_handled': true, 'join.unknown_blocking_dialog': true, 'join.ui_locale_not_english': true,
-  'join.refused': true, 'join.guest_step': true,
+  'join.refused': true, 'join.knock_expired': true, 'join.guest_step': true,
   'admission.waiting': true, 'admission.admitted': true, 'admission.rejected': true, 'admission.blocked': true, 'admission.failed': true,
   'leave.completed': true, 'leave.failed': true, 'removal.detected': true, 'removal.monitor_stopped': true,
   'process.fatal': true,
@@ -41,7 +41,7 @@ const ERROR_CODES: Record<string, true> = {
   host_denial: true, captcha_pending: true, captcha_unsolved: true, error_page: true,
   selector_not_found: true,
   admission_unconfirmed: true, admission_error: true,
-  join_refused: true,
+  join_refused: true, knock_expired: true,
 };
 const REFUSED_CALLS: Record<string, true> = {
   resolve_meeting_space: true, create_meeting_device: true, refusal_screen: true,

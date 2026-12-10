@@ -54,6 +54,15 @@ export const googleWaitingRoomIndicators: string[] = [
   'button:has-text("Return to home screen")',
 ];
 
+// Meet's own end of an unanswered knock (upstream Vexa-ai/vexa#2100): about 10 min after
+// "Ask to join", with nobody admitting, Meet swaps the lobby for "No one responded to your
+// request to join the call", counts down 60 s, then redirects off meet.google.com
+// (workspace.google.com). Nobody said no and nothing broke: the host never answered. The screen
+// also shows "Return to home screen" (a waiting indicator, #471), so admission checks this first.
+export const googleKnockExpiredIndicators: string[] = [
+  'text=No one responded to your request to join',
+];
+
 // Meet refused the knock itself (upstream Vexa-ai/vexa#1921; TC-2443): its ResolveMeetingSpace call
 // (lobby load) or CreateMeetingDevice call (right after "Ask to join" / "Join now") answers HTTP 403,
 // the page throws `DisconnectedError, EndCause = 72, StartupCode = 200`, and it shows "You can't join
