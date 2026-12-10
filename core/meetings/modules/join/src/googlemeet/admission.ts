@@ -6,13 +6,14 @@ import {
   googleInitialAdmissionIndicators,
   googleWaitingRoomIndicators,
   googleRejectionIndicators,
+  googleKnockExpiredIndicators,
   googleConsentPromptIndicators
 } from "./selectors";
 
 // AdmissionError + AdmissionOutcome moved to ../shared/admission so every platform (jitsi/zoom/
 // teams) throws the SAME typed error the JoinDriver maps, without one platform depending on another.
 import { AdmissionError } from "../shared/admission";
-import { throwIfGoogleJoinRefused, checkForGoogleJoinRefused, GoogleJoinRefusedError } from "./refusal";
+import { throwIfGoogleJoinRefused, checkForGoogleJoinRefused, GoogleJoinRefusedError, GoogleKnockExpiredError } from "./refusal";
 import { detectGeminiNotice, handleGeminiNotice, hasBlockingNoticeDialog, hasModalDialog } from "./gemini-notice";
 export { detectGeminiNotice, handleGeminiNotice, hasBlockingNoticeDialog, hasModalDialog };
 import { createAdmissionBlockedReporter, type AdmissionBlockReason } from "./admission-blocked";
@@ -311,14 +312,14 @@ export async function checkForGoogleAdmissionSilent(page: Page): Promise<boolean
 }
 
 // Helper function to check for waiting room indicators. Meet's refusal screen ("You can't join this
-// video call", refusal.ts) carries "Return to home screen" too, and can render between a poll's
-// refusal check and this one: a refused page is never the waiting room.
+// video call", refusal.ts) and knock-expired screen ("No one responded", #2100) both carry
+// "Return to home screen" too, and can render between a poll's checks: neither is the waiting room.
 export async function checkForWaitingRoomIndicators(page: Page): Promise<boolean> {
   for (const waitingIndicator of googleWaitingRoomIndicators) {
     try {
       const element = await page.locator(waitingIndicator).first();
       if (await element.isVisible()) {
-        return !(await checkForGoogleJoinRefused(page));
+        return !(await checkForGoogleJoinRefused(page)) && !(await checkForGoogleKnockExpired(page));
       }
     } catch {
       continue;
@@ -430,6 +431,35 @@ async function throwIfGoogleAdmissionRejected(page: Page, _context: string): Pro
   }
 }
 
+// Meet ended the knock itself: the "No one responded" screen, or the page already left
+// meet.google.com for workspace.google.com (where that screen sends the bot after its 60 s countdown). Either way the host
+// never admitted the bot, so the wait is a lobby timeout, never "no meeting indicators found", and a typed one:
+// the knock loop asks again while our own budget has room (refusal.ts).
+export async function checkForGoogleKnockExpired(page: Page): Promise<string | null> {
+  try {
+    const url = typeof (page as any).url === "function" ? page.url() : "";
+    let host = "";
+    try { host = url ? new URL(url).hostname : ""; } catch { host = ""; }
+    // Only the landing that screen sends the bot to: a sign-in or other off-Meet page is not this.
+    if (host === "workspace.google.com") return "redirected off Google Meet to workspace.google.com";
+    for (const selector of googleKnockExpiredIndicators) {
+      const visible = await page.locator(selector).first().isVisible().catch(() => false);
+      if (visible) return 'Meet showed "No one responded to your request to join the call"';
+    }
+  } catch {
+    // An unreadable page is not evidence of an expired knock.
+  }
+  return null;
+}
+
+async function throwIfGoogleKnockExpired(page: Page, context: string): Promise<void> {
+  const why = await checkForGoogleKnockExpired(page);
+  if (why) {
+    log(`⌛ Google Meet ended the join request unanswered (${why}, ${context})`);
+    throw new GoogleKnockExpiredError(why);
+  }
+}
+
 // New function to wait for Google Meet meeting admission (canonical Teams-style)
 export async function waitForGoogleMeetingAdmission(
   page: Page,
@@ -486,6 +516,7 @@ export async function waitForGoogleMeetingAdmission(
     // Meet may refuse the knock outright ("You can't join this video call", see refusal.ts). Its
     // screen carries "Return to home screen", a waiting indicator, so this runs before that check.
     await throwIfGoogleJoinRefused(page, "admission start");
+    await throwIfGoogleKnockExpired(page, "admission start");
 
     log("Bot not yet admitted - checking for Google Meet waiting room indicators...");
     
@@ -528,6 +559,7 @@ export async function waitForGoogleMeetingAdmission(
         // terminal rejection state before treating the page as still waiting.
         await throwIfGoogleJoinRefused(page, "waiting-room polling");
         await throwIfGoogleAdmissionRejected(page, "waiting-room polling");
+        await throwIfGoogleKnockExpired(page, "waiting-room polling");
 
         // Check if we're still in waiting room using visibility
         const stillWaiting = await checkForWaitingRoomIndicators(page);
@@ -562,6 +594,7 @@ export async function waitForGoogleMeetingAdmission(
       }
       
       // After waiting, check if we're still in waiting room using visibility
+      await throwIfGoogleKnockExpired(page, "waiting-room final check");
       const finalWaitingCheck = await checkForWaitingRoomIndicators(page);
       
       if (finalWaitingCheck) {
@@ -587,6 +620,7 @@ export async function waitForGoogleMeetingAdmission(
         // Refusal and rejection checks first
         await throwIfGoogleJoinRefused(page, "polling mode");
         await throwIfGoogleAdmissionRejected(page, "polling mode");
+        await throwIfGoogleKnockExpired(page, "polling mode");
 
         // Admission indicators — if meeting controls are visible, bot is admitted
         // regardless of any residual lobby-like elements in the DOM
@@ -638,6 +672,7 @@ export async function waitForGoogleMeetingAdmission(
           await handleNoticeIfInCall(page, botConfig);
           await throwIfGoogleJoinRefused(page, "late waiting-room polling");
           await throwIfGoogleAdmissionRejected(page, "late waiting-room polling");
+          await throwIfGoogleKnockExpired(page, "late waiting-room polling");
 
           const stillWaiting = await checkForWaitingRoomIndicators(page);
           if (!stillWaiting) {
@@ -674,6 +709,7 @@ export async function waitForGoogleMeetingAdmission(
     log("No admission indicators after timeout - checking rejection one last time...");
     await throwIfGoogleJoinRefused(page, "final check");
     await throwIfGoogleAdmissionRejected(page, "final check");
+    await throwIfGoogleKnockExpired(page, "final check");
 
     // Distinguish lobby-timeout from join-failure by checking waiting-room state
     const lobbyStillVisible = await checkForWaitingRoomIndicators(page);
@@ -712,10 +748,15 @@ export async function waitForGoogleMeetingAdmission(
       ...await observedPageContext(page),
     });
     // Re-throw AdmissionError instances unchanged so callers can inspect outcome. Any unresolved failure
-    // (not a host denial, not a cancelled join) escalates here too, so no exit — including an unexpected error
-    // from a step above — can leave the bot silent in `awaiting_admission`.
+    // (not a host denial, not a retryable knock expiry, not a cancelled join) escalates here too, so no
+    // exit — including an unexpected error from a step above — can leave the bot silent in `awaiting_admission`.
     if (error instanceof AdmissionError) {
-      if (error.outcome === "lobby_timeout" || error.outcome === "join_failure") await escalateUnresolvedExit(page, botConfig);
+      if (
+        !(error instanceof GoogleKnockExpiredError) &&
+        (error.outcome === "lobby_timeout" || error.outcome === "join_failure")
+      ) {
+        await escalateUnresolvedExit(page, botConfig);
+      }
       throw error;
     }
     await escalateUnresolvedExit(page, botConfig);
