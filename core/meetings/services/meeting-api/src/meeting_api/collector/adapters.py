@@ -25,6 +25,7 @@ import secrets
 from datetime import datetime, timezone
 from typing import Optional
 
+from ..recordings.deletion import meeting_artifacts_removed, whole_deletion
 from .ports import RedisBus, TranscriptStore
 
 log = logging.getLogger("meeting_api.collector.adapters")
@@ -792,6 +793,8 @@ class SqlAlchemyTranscriptStore:
             if not meeting:
                 return None
             data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
+            if meeting_artifacts_removed(data):
+                return None
             data["workspace_id"] = workspace_id
             meeting.data = data
             flag_modified(meeting, "data")
@@ -807,8 +810,10 @@ class SqlAlchemyTranscriptStore:
             meeting = (await db.execute(stmt)).scalars().first()
             if not meeting:
                 return None
-            grant, secret = _build_share_grant(mode, allowed_emails, expires_in_sec)
             data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
+            if meeting_artifacts_removed(data):
+                return None
+            grant, secret = _build_share_grant(mode, allowed_emails, expires_in_sec)
             data["share_grants"] = list(data.get("share_grants", [])) + [grant]
             meeting.data = data
             flag_modified(meeting, "data")
@@ -886,6 +891,8 @@ class SqlAlchemyTranscriptStore:
             if not meeting or not isinstance(meeting.data, dict):
                 return None
             data = dict(meeting.data)
+            if meeting_artifacts_removed(data):
+                return None
             h = _sha(secret)
             grant = next((g for g in data.get("share_grants", []) if g.get("secret_hash") == h), None)
             if not grant:
@@ -945,15 +952,28 @@ class SqlAlchemyTranscriptStore:
             await db.execute(stmt, {"mid": int(meeting_id), "sids": ids})
             await db.commit()
 
-    async def upsert_segments(self, meeting_id, segments) -> None:
+    async def artifacts_removed(self, meeting_id: int) -> bool:
+        from sqlalchemy import select
+
+        from .models import Meeting
+
+        async with self._session_factory() as db:
+            mark = (await db.execute(
+                select(Meeting.data["artifact_deletion"]).where(Meeting.id == int(meeting_id))
+            )).scalar_one_or_none()
+            return whole_deletion(mark)
+
+    async def upsert_segments(self, meeting_id, segments) -> Optional[bool]:
         """The db-writer's durable sink — UPSERT a batch of flushed segments into ``transcriptions``
         on the segment identity ``(meeting_id, segment_id)`` (the partial unique index
         ``ix_transcription_meeting_segment`` in the admin-api authoritative schema), exactly the
         parent db-writer's ON CONFLICT statement: idempotent, a re-flushed rewrite lands as an
-        UPDATE, never a duplicate row."""
+        UPDATE, never a duplicate row. False tells the writer to discard a removed meeting's cache."""
         from datetime import datetime as _dt
 
-        from sqlalchemy import text as sql_text  # lazy: not needed for the in-memory fakes
+        from sqlalchemy import select, text as sql_text
+
+        from .models import Meeting
 
         rows = []
         for seg in segments:
@@ -976,59 +996,24 @@ class SqlAlchemyTranscriptStore:
         if not rows:
             return
         async with self._session_factory() as db:
-            for row in rows:
-                await db.execute(
-                    sql_text("""
-                        INSERT INTO transcriptions (meeting_id, start_time, end_time, text, speaker, language, session_uid, segment_id, created_at)
-                        VALUES (:mid, :start, :end, :text, :speaker, :lang, :uid, :segid, :created)
-                        ON CONFLICT (meeting_id, segment_id) WHERE segment_id IS NOT NULL
-                        DO UPDATE SET text = EXCLUDED.text, speaker = EXCLUDED.speaker,
-                                      start_time = EXCLUDED.start_time, end_time = EXCLUDED.end_time,
-                                      language = EXCLUDED.language, created_at = EXCLUDED.created_at
-                    """),
-                    row,
-                )
-            await db.commit()
-
-    async def processed_view_cursor(self, meeting_id, view_id) -> Optional[str]:
-        """The ``source_cursor`` of the ``view_id`` view inside ``meeting.data['processed']['views']``
-        — the last ``proc:meeting:{id}`` stream entry already durable; the db-writer resumes after it."""
-        from sqlalchemy import select
-
-        from .models import Meeting
-
-        async with self._session_factory() as db:
-            m = (await db.execute(select(Meeting).where(Meeting.id == int(meeting_id)))).scalars().first()
-            if not m or not isinstance(m.data, dict):
+            locked = (await db.execute(
+                select(Meeting.data["artifact_deletion"]).where(Meeting.id == int(meeting_id)).with_for_update()
+            )).one_or_none()
+            if locked is None:
                 return None
-            view = _find_processed_view(m.data, view_id)
-            return view.get("source_cursor") if view else None
-
-    async def merge_processed_view(
-        self, meeting_id, *, view_id, kind, notes, source_cursor, params=None,
-    ) -> None:
-        """Persist drained copilot notes into the meeting row's ``data['processed']['views']``
-        JSONB (the documented meeting.data home — the same pattern recordings/notes/docs use; NO
-        schema change), in the ADDRESSABLE, VERSIONED multi-consumer shape (release DoD):
-        the view keyed ``view_id`` is upserted (other views preserved), its ``doc['notes']`` merged
-        by note id, ``params`` = the processing metadata APPLIED, ``source_cursor`` = the stream
-        position the view reflects. ONE ``SELECT … FOR UPDATE`` row lock."""
-        from sqlalchemy import select
-        from sqlalchemy.orm.attributes import flag_modified
-
-        from .models import Meeting
-
-        async with self._session_factory() as db:
-            stmt = select(Meeting).where(Meeting.id == int(meeting_id)).with_for_update()
-            meeting = (await db.execute(stmt)).scalars().first()
-            if not meeting:
-                return
-            data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
-            meeting.data = _upsert_processed_view(
-                data, view_id=view_id, kind=kind, notes=notes,
-                source_cursor=source_cursor, params=params,
+            if whole_deletion(locked[0]):
+                return False
+            await db.execute(
+                sql_text("""
+                    INSERT INTO transcriptions (meeting_id, start_time, end_time, text, speaker, language, session_uid, segment_id, created_at)
+                    VALUES (:mid, :start, :end, :text, :speaker, :lang, :uid, :segid, :created)
+                    ON CONFLICT (meeting_id, segment_id) WHERE segment_id IS NOT NULL
+                    DO UPDATE SET text = EXCLUDED.text, speaker = EXCLUDED.speaker,
+                                  start_time = EXCLUDED.start_time, end_time = EXCLUDED.end_time,
+                                  language = EXCLUDED.language, created_at = EXCLUDED.created_at
+                """),
+                rows,
             )
-            flag_modified(meeting, "data")
             await db.commit()
 
     async def processed_view_cursor(self, meeting_id, view_id) -> Optional[str]:
@@ -1047,7 +1032,7 @@ class SqlAlchemyTranscriptStore:
 
     async def merge_processed_view(
         self, meeting_id, *, view_id, kind, notes, source_cursor, params=None,
-    ) -> None:
+    ) -> Optional[bool]:
         """Persist drained copilot notes into the meeting row's ``data['processed']['views']``
         JSONB (the documented meeting.data home — the same pattern recordings/notes/docs use; NO
         schema change), in the ADDRESSABLE, VERSIONED multi-consumer shape (release DoD):
@@ -1065,6 +1050,8 @@ class SqlAlchemyTranscriptStore:
             if not meeting:
                 return
             data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
+            if meeting_artifacts_removed(data):
+                return False
             meeting.data = _upsert_processed_view(
                 data, view_id=view_id, kind=kind, notes=notes,
                 source_cursor=source_cursor, params=params,
@@ -1097,6 +1084,8 @@ class SqlAlchemyTranscriptStore:
             if not meeting:
                 return None
             data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
+            if meeting_artifacts_removed(data):
+                return None
             docs = mutator(list(data.get("docs", [])))
             data["docs"] = docs
             meeting.data = data
@@ -1139,6 +1128,8 @@ class SqlAlchemyTranscriptStore:
             if not meeting:
                 return None
             data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
+            if meeting_artifacts_removed(data):
+                return None
             prev_status = meeting.status
             prev_at = data.get("scheduled_at")
             new_at = scheduled_at if status == "scheduled" else None
@@ -1280,6 +1271,8 @@ class SqlAlchemyTranscriptStore:
             if meeting is None:
                 return None
             data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
+            if meeting_artifacts_removed(data):
+                return None
             if calendar_uid:
                 data["calendar_uid"] = calendar_uid
             if calendar_sources:
@@ -1337,6 +1330,14 @@ class SqlAlchemyTranscriptStore:
             JOIN meetings m ON m.id = t.meeting_id,
                  websearch_to_tsquery('{cfg}', :q) AS qq
             WHERE m.user_id = :uid
+              AND NOT COALESCE((
+                  jsonb_typeof(m.data->'artifact_deletion') = 'object'
+                  AND m.data->'artifact_deletion' <> '{{}}'::jsonb
+                  AND (m.data->'artifact_deletion'->>'state' IN ('pending', 'completed')
+                    OR NOT ((m.data->'artifact_deletion') ? 'state'))
+                  AND (m.data->'artifact_deletion'->>'intent' = 'meeting'
+                    OR NOT ((m.data->'artifact_deletion') ? 'legacy_recording'))
+              ), false)
               AND to_tsvector('{cfg}', t.text) @@ qq
               -- Explicit casts: asyncpg cannot infer a bind parameter's type when it appears
               -- only in `IS NULL` ("could not determine data type of parameter $3"), so an
@@ -1427,6 +1428,8 @@ class SqlAlchemyTranscriptStore:
             # `title` lives in the data blob, NOT as a column — same place update_planned_meeting
             # puts it. Both writes therefore go through `data`, and both need flag_modified.
             data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
+            if meeting_artifacts_removed(data):
+                return None
             touched = False
 
             if title is not None:
@@ -1483,7 +1486,7 @@ class SqlAlchemyTranscriptStore:
                 select(Meeting).where(Meeting.id == meeting_id, Meeting.user_id == user_id)
                 .with_for_update()
             )).scalars().first()
-            if meeting is None:
+            if meeting is None or meeting_artifacts_removed(meeting.data or {}):
                 return None
             if meeting.status not in ("idle", "scheduled"):
                 return {"error": "conflict"}
@@ -1590,7 +1593,7 @@ class SqlAlchemyTranscriptStore:
             )).scalars().first()
             if meeting is None:
                 return None
-            if meeting.status not in ("idle", "scheduled"):
+            if meeting.status not in ("idle", "scheduled") or meeting_artifacts_removed(meeting.data or {}):
                 return False
             await db.delete(meeting)
             await db.commit()
@@ -1598,11 +1601,11 @@ class SqlAlchemyTranscriptStore:
 
     async def prepare_completed_artifact_deletion(self, user_id, meeting_id) -> "Optional[dict]":
         from copy import deepcopy
-        from datetime import datetime, timezone
 
         from sqlalchemy import select
         from sqlalchemy.orm.attributes import flag_modified
 
+        from ..recordings.deletion import whole_deletion_mark
         from .models import Meeting
 
         async with self._session_factory() as db:
@@ -1626,14 +1629,7 @@ class SqlAlchemyTranscriptStore:
                 prior and prior.get("state", "completed") == "completed"
             )
             cleanup_version = int(prior.get("cleanup_version") or 0) + 1
-            data["artifact_deletion"] = {
-                "state": "pending",
-                "requested_at": prior.get("requested_at")
-                or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "scope": "primary_transcript_and_recording_storage",
-                "backup_residuals": "expire_under_deployment_retention_policy",
-                "cleanup_version": cleanup_version,
-            }
+            data["artifact_deletion"] = whole_deletion_mark("pending", prior, cleanup_version=cleanup_version)
             meeting.data = data
             flag_modified(meeting, "data")
             await db.commit()
@@ -1641,16 +1637,16 @@ class SqlAlchemyTranscriptStore:
                 "meeting_id": meeting.id,
                 "recordings": deepcopy(list(data.get("recordings") or [])),
                 "attributed_audio_manifest": manifest,
+                "object_keys": prior.get("object_keys") or [],
                 "cleanup_version": cleanup_version,
                 "already_deleted": already_deleted,
             }
 
     async def finalize_completed_artifact_deletion(self, user_id, meeting_id, cleanup_plan=None) -> "Optional[bool]":
-        from datetime import datetime, timezone
-
         from sqlalchemy import delete, select
         from sqlalchemy.orm.attributes import flag_modified
 
+        from ..recordings.deletion import recording_snapshot_covers, whole_deletion_mark
         from .models import Meeting, Transcription
 
         async with self._session_factory() as db:
@@ -1672,7 +1668,7 @@ class SqlAlchemyTranscriptStore:
             # The objects deleted above came from this request's snapshot.  A concurrent rejected
             # PUT can restore a deterministic attributed ledger after that snapshot; preserving a
             # mismatched value makes the next public delete discover and remove it.
-            if data.get("recordings") == cleanup_plan.get("recordings"):
+            if recording_snapshot_covers(data, cleanup_plan):
                 data.pop("recordings", None)
             # TC-583: the stored manifest is header-only — assemble its table ranges before
             # comparing to the (assembled) plan snapshot, and drop the table rows when the
@@ -1690,13 +1686,7 @@ class SqlAlchemyTranscriptStore:
                 )
             for key in ("processed", "notes", "share_grants", "transcript_viewers"):
                 data.pop(key, None)
-            data["artifact_deletion"] = {
-                "state": "completed",
-                "completed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "scope": "primary_transcript_and_recording_storage",
-                "backup_residuals": "expire_under_deployment_retention_policy",
-                "cleanup_version": cleanup_plan["cleanup_version"],
-            }
+            data["artifact_deletion"] = whole_deletion_mark("completed", deletion)
             meeting.data = data
             flag_modified(meeting, "data")
             await db.commit()
@@ -1704,10 +1694,9 @@ class SqlAlchemyTranscriptStore:
         # The DB tombstone makes this retryable: if Redis cleanup fails, a repeat reaches this same
         # terminal row and tries the cache/stream cleanup again without resurrecting durable data.
         if self._redis is not None:
-            await self._redis.delete(
-                f"meeting:{meeting_id}:segments", f"proc:meeting:{meeting_id}"
-            )
-            await self._redis.srem("active_meetings", str(meeting_id))
+            from .db_writer import discard_meeting_cache
+
+            await discard_meeting_cache(self._redis, meeting_id)
         return True
 
 

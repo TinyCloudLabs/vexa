@@ -1,0 +1,1 @@
+- The recorder checks uploads more strictly.

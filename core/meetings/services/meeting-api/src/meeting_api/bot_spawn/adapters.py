@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ..lifecycle.machine import dominant_completion_reason
+from ..recordings.deletion import meeting_artifacts_removed
 from ..sessions import new_session
 from .ports import (
     DuplicateMeeting,
@@ -24,6 +25,7 @@ from .ports import (
     SpawnFailed,
     WorkloadUnknown,
     _archive_completion,
+    _authority_write_allowed,
     _stopped_reopen_detail,
     reconcile_grace_for_status,
 )
@@ -302,7 +304,7 @@ class SqlAlchemyMeetingRepo:
                 # FOR UPDATE: db-writer/recordings/docs all lock before read-modify-write of data
                 # JSONB; without it a concurrent db-writer merge commit is clobbered (#53 review).
             ).scalars().first()
-            if m is None:
+            if m is None or meeting_artifacts_removed(m.data or {}):
                 return
             m.status = status
             merged = dict(m.data) if isinstance(m.data, dict) else {}
@@ -620,7 +622,7 @@ class SqlAlchemyMeetingRepo:
             meeting = (await db.execute(
                 select(Meeting).where(Meeting.id == meeting_id).with_for_update()
             )).scalars().first()
-            if meeting is None:
+            if meeting is None or meeting_artifacts_removed(meeting.data or {}):
                 return
             data = dict(meeting.data) if isinstance(meeting.data, dict) else {}
             for k, v in patch.items():
@@ -679,6 +681,8 @@ class SqlAlchemyMeetingRepo:
             if row is None:
                 return False
             data = dict(row.data) if isinstance(row.data, dict) else {}
+            if not _authority_write_allowed(row.status, data):
+                return False
             metadata = data.get("service_authority")
             if (
                 not isinstance(metadata, dict)
@@ -782,6 +786,8 @@ class SqlAlchemyMeetingRepo:
             if row is None:
                 return None
             data = dict(row.data) if isinstance(row.data, dict) else {}
+            if not _authority_write_allowed(row.status, data):
+                return None
             metadata = data.get("service_authority")
             if (
                 not isinstance(metadata, dict)
@@ -841,6 +847,8 @@ class SqlAlchemyMeetingRepo:
             if row is None:
                 return False
             data = dict(row.data) if isinstance(row.data, dict) else {}
+            if not _authority_write_allowed(row.status, data):
+                return False
             metadata = data.get("service_authority")
             if (
                 not isinstance(metadata, dict)
@@ -913,7 +921,7 @@ class SqlAlchemyMeetingRepo:
             m = (
                 await db.execute(select(Meeting).where(Meeting.id == meeting_id).with_for_update())
             ).scalars().first()
-            if m is None:
+            if m is None or meeting_artifacts_removed(m.data or {}):
                 return None
             m.status = "failed"
             merged = dict(m.data) if isinstance(m.data, dict) else {}

@@ -5,6 +5,7 @@ import hashlib
 import math
 from typing import Optional
 
+from .deletion import meeting_artifacts_removed
 from .service import SessionNotFound
 from .ledger import (ledger_empty, ledger_find, ledger_has_sequence, ledger_rows,
                      materialize_manifest, union_ranges)
@@ -23,6 +24,12 @@ _IMMUTABLE = (
 
 class AttributedConflict(Exception):
     pass
+
+
+def _attributed_removed(data: dict) -> bool:
+    # Preserve the attributed ledger's existing handling of stateful deletion markers.
+    deletion = data.get("artifact_deletion") or {}
+    return deletion.get("state") in ("pending", "completed") or meeting_artifacts_removed(data)
 
 
 def _manifest(meeting_id: int, prior: Optional[dict] = None) -> dict:
@@ -127,8 +134,7 @@ async def reserve_attributed_range(repo, *, token_meeting_id: Optional[int], ses
         # TC-583: ``manifest["ranges"]`` is the per-range-table ledger view — the keyed probes stay
         # O(1) under the row lock; iteration/len would materialize the whole ledger and must stay
         # off this path (the helpers also admit the plain list a fresh, header-less manifest has).
-        deletion = data_json.get("artifact_deletion") or {}
-        if deletion.get("state") in ("pending", "completed"):
+        if _attributed_removed(data_json):
             raise AttributedConflict("attributed audio artifact deletion is in progress")
         manifest = _manifest(meeting_id, data_json.get("attributed_audio_manifest"))
         ranges = manifest["ranges"]
@@ -180,7 +186,7 @@ async def _retain_uncertain_upload_cleanup(repo, *, meeting_id: int, incoming: d
         # This key was not necessarily in a deletion's storage snapshot.  Advance the fence even
         # when the manifest happens to compare equal, so a stale finalizer cannot erase its only
         # cleanup evidence.
-        if deletion.get("state") in ("pending", "completed"):
+        if _attributed_removed(data_json):
             retrying = dict(deletion)
             retrying["state"] = "pending"
             retrying["cleanup_version"] = int(deletion.get("cleanup_version") or 0) + 1
@@ -206,8 +212,7 @@ async def upload_reserved_attributed_range(repo, storage, *, token_meeting_id: O
     incoming = dict(range_data); incoming.pop("state", None); incoming.pop("path", None); incoming.pop("storage_path", None)
 
     async def find_reserved(data_json):
-        deletion = data_json.get("artifact_deletion") or {}
-        if deletion.get("state") in ("pending", "completed"):
+        if _attributed_removed(data_json):
             raise AttributedConflict("attributed audio artifact deletion is in progress")
         manifest = _manifest(meeting_id, data_json.get("attributed_audio_manifest"))
         found = await ledger_find(manifest["ranges"], incoming.get("idempotency_key"))
@@ -230,8 +235,7 @@ async def upload_reserved_attributed_range(repo, storage, *, token_meeting_id: O
         await storage.upload(key, data, content_type="application/octet-stream")
     except Exception:
         async def fail(data_json):
-            deletion = data_json.get("artifact_deletion") or {}
-            if deletion.get("state") in ("pending", "completed"):
+            if _attributed_removed(data_json):
                 return data_json, True
             manifest = _manifest(meeting_id, data_json.get("attributed_audio_manifest"))
             found = await ledger_find(manifest["ranges"], incoming["idempotency_key"])
@@ -250,8 +254,7 @@ async def upload_reserved_attributed_range(repo, storage, *, token_meeting_id: O
         raise
 
     async def acknowledge(data_json):
-        deletion = data_json.get("artifact_deletion") or {}
-        if deletion.get("state") in ("pending", "completed"):
+        if _attributed_removed(data_json):
             raise AttributedConflict("attributed audio artifact deletion is in progress")
         manifest = _manifest(meeting_id, data_json.get("attributed_audio_manifest"))
         # Another request can finish this deterministic PUT and close the manifest while this
@@ -286,8 +289,7 @@ async def fail_reserved_attributed_range(repo, *, token_meeting_id: Optional[int
     _validate(range_data)
     incoming = dict(range_data); incoming.pop("state", None); incoming.pop("path", None); incoming.pop("storage_path", None)
     async def fail(data_json):
-        deletion = data_json.get("artifact_deletion") or {}
-        if deletion.get("state") in ("pending", "completed"):
+        if _attributed_removed(data_json):
             raise AttributedConflict("attributed audio artifact deletion is in progress")
         manifest = _manifest(meeting_id, data_json.get("attributed_audio_manifest"))
         found = await ledger_find(manifest["ranges"], incoming.get("idempotency_key"))
@@ -306,8 +308,7 @@ async def fail_reserved_attributed_range(repo, *, token_meeting_id: Optional[int
 async def attributed_manifest_for_session(repo, *, token_meeting_id: Optional[int], session_uid: str) -> dict:
     meeting_id = await _session_meeting(repo, token_meeting_id=token_meeting_id, session_uid=session_uid)
     async def read(data_json):
-        deletion = data_json.get("artifact_deletion") or {}
-        if deletion.get("state") in ("pending", "completed"):
+        if _attributed_removed(data_json):
             raise AttributedConflict("attributed audio artifact deletion is in progress")
         manifest = _manifest(meeting_id, data_json.get("attributed_audio_manifest"))
         return data_json, public_manifest(await materialize_manifest(manifest))
@@ -343,8 +344,7 @@ async def close_attributed_manifest(repo, *, token_meeting_id: Optional[int], se
         }
 
     async def close(data_json):
-        deletion = data_json.get("artifact_deletion") or {}
-        if deletion.get("state") in ("pending", "completed"):
+        if _attributed_removed(data_json):
             raise AttributedConflict("attributed audio artifact deletion is in progress")
         manifest = _manifest(meeting_id, data_json.get("attributed_audio_manifest"))
         rows = await ledger_rows(manifest["ranges"])
@@ -367,7 +367,7 @@ def public_manifest(manifest: dict) -> dict:
 
 async def attributed_manifest_for_owner(repo, *, user_id: int, meeting_id: int) -> dict:
     artifact = await repo.attributed_artifacts_for_owner(user_id, meeting_id)
-    if artifact and (artifact.get("artifact_deletion") or {}).get("state") in ("pending", "completed"):
+    if artifact and _attributed_removed(artifact):
         raise SessionNotFound("attributed audio manifest not found")
     manifest = artifact.get("manifest") if artifact else None
     if not manifest: raise SessionNotFound("attributed audio manifest not found")
@@ -381,8 +381,7 @@ async def attributed_range_for_owner(repo, storage, *, user_id: int, meeting_id:
     # the same snapshot, so the deletion/state checks see one consistent view.
     snapshot = await repo.attributed_range_state_for_owner(user_id, meeting_id, sequence)
     data = snapshot.get("data") if snapshot else None
-    deletion = (data or {}).get("artifact_deletion") or {}
-    if deletion.get("state") in ("pending", "completed"):
+    if _attributed_removed(data or {}):
         raise SessionNotFound("attributed audio range not found")
     manifest = (data or {}).get("attributed_audio_manifest")
     if not isinstance(manifest, dict) or manifest.get("state") != "closed":

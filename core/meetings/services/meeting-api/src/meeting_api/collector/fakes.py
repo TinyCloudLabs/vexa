@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 from typing import Optional
 
+from ..recordings.deletion import meeting_artifacts_removed
+
 
 def _segment_to_api(seg: dict) -> dict:
     """A stored segment → api.v1 ``TranscriptionSegment`` (start/end/text/language required)."""
@@ -313,7 +315,7 @@ class InMemoryTranscriptStore:
 
     async def bind_workspace(self, user_id, platform, native_meeting_id, workspace_id):
         mid = self._find(user_id, platform, native_meeting_id)
-        if mid is None:
+        if mid is None or await self.artifacts_removed(mid):
             return None
         self._meetings[mid]["data"]["workspace_id"] = workspace_id
         return workspace_id
@@ -323,6 +325,8 @@ class InMemoryTranscriptStore:
         from .adapters import _build_share_grant
 
         if mid is None or mid not in self._meetings:
+            return None
+        if meeting_artifacts_removed(self._meetings[mid]["data"]):
             return None
         grant, secret = _build_share_grant(mode, allowed_emails, expires_in_sec)
         self._meetings[mid]["data"].setdefault("share_grants", []).append(grant)
@@ -357,7 +361,7 @@ class InMemoryTranscriptStore:
         except ValueError:
             return None
         m = self._meetings.get(mid)
-        if not m:
+        if not m or meeting_artifacts_removed(m["data"]):
             return None
         grant = next((g for g in m["data"].get("share_grants", []) if g.get("secret_hash") == _sha(secret)), None)
         if not grant:
@@ -374,7 +378,7 @@ class InMemoryTranscriptStore:
         from .adapters import _upsert_doc
 
         mid = self._find(user_id, platform, native_meeting_id)
-        if mid is None:
+        if mid is None or await self.artifacts_removed(mid):
             return None
         data = self._meetings[mid]["data"]
         docs = _upsert_doc(list(data.get("docs", [])), doc)
@@ -385,7 +389,7 @@ class InMemoryTranscriptStore:
         from .adapters import _remove_doc
 
         mid = self._find(user_id, platform, native_meeting_id)
-        if mid is None:
+        if mid is None or await self.artifacts_removed(mid):
             return None
         data = self._meetings[mid]["data"]
         docs = _remove_doc(list(data.get("docs", [])), path)
@@ -398,6 +402,8 @@ class InMemoryTranscriptStore:
             return None
         m = self._meetings[mid]
         data = m["data"]
+        if meeting_artifacts_removed(data):
+            return None
         prev_status = m.get("status")
         prev_at = data.get("scheduled_at")
         new_at = scheduled_at if status == "scheduled" else None
@@ -496,6 +502,8 @@ class InMemoryTranscriptStore:
         if m is None or m["user_id"] != user_id:
             return None
         data = m["data"]
+        if meeting_artifacts_removed(data):
+            return None
         if calendar_uid:
             data["calendar_uid"] = calendar_uid
         if calendar_sources:
@@ -538,8 +546,8 @@ class InMemoryTranscriptStore:
 
         hits = []
         for mid, m in self._meetings.items():
-            if m["user_id"] != user_id:
-                continue          # owner-scoped, fail-closed — mirrors the adapter
+            if m["user_id"] != user_id or meeting_artifacts_removed(m["data"]):
+                continue
             if platform and m["platform"] != platform:
                 continue
             # The EXACT row wins over the room code, and is checked first: a caller that has
@@ -593,6 +601,8 @@ class InMemoryTranscriptStore:
         if m is None or m["user_id"] != user_id:
             return None
         data = m["data"]
+        if meeting_artifacts_removed(data):
+            return None
         # `title` lives in the data blob, NOT as a top-level field — mirrors the adapter and
         # update_planned_meeting. Writing it anywhere else persists nothing.
         if title is not None:
@@ -623,6 +633,8 @@ class InMemoryTranscriptStore:
     async def update_planned_meeting(self, user_id, meeting_id, updates):
         m = self._meetings.get(meeting_id)
         if m is None or m["user_id"] != user_id:
+            return None
+        if meeting_artifacts_removed(m["data"]):
             return None
         if m["status"] not in ("idle", "scheduled"):
             return {"error": "conflict"}
@@ -701,13 +713,13 @@ class InMemoryTranscriptStore:
         m = self._meetings.get(meeting_id)
         if m is None or m["user_id"] != user_id:
             return None
-        if m["status"] not in ("idle", "scheduled"):
+        if m["status"] not in ("idle", "scheduled") or meeting_artifacts_removed(m["data"]):
             return False
         del self._meetings[meeting_id]
         return True
 
     async def prepare_completed_artifact_deletion(self, user_id, meeting_id):
-        from datetime import datetime, timezone
+        from ..recordings.deletion import whole_deletion_mark
 
         m = self._meetings.get(meeting_id)
         if m is None or m["user_id"] != user_id:
@@ -718,25 +730,19 @@ class InMemoryTranscriptStore:
         prior = data.get("artifact_deletion") or {}
         already_deleted = bool(prior and prior.get("state", "completed") == "completed")
         cleanup_version = int(prior.get("cleanup_version") or 0) + 1
-        data["artifact_deletion"] = {
-            "state": "pending",
-            "requested_at": prior.get("requested_at")
-            or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "scope": "primary_transcript_and_recording_storage",
-            "backup_residuals": "expire_under_deployment_retention_policy",
-            "cleanup_version": cleanup_version,
-        }
+        data["artifact_deletion"] = whole_deletion_mark("pending", prior, cleanup_version=cleanup_version)
         m["data"] = data
         return {
             "meeting_id": meeting_id,
             "recordings": list(data.get("recordings") or []),
             "attributed_audio_manifest": data.get("attributed_audio_manifest"),
+            "object_keys": prior.get("object_keys") or [],
             "cleanup_version": cleanup_version,
             "already_deleted": already_deleted,
         }
 
     async def finalize_completed_artifact_deletion(self, user_id, meeting_id, cleanup_plan=None):
-        from datetime import datetime, timezone
+        from ..recordings.deletion import recording_snapshot_covers, whole_deletion_mark
 
         m = self._meetings.get(meeting_id)
         if m is None or m["user_id"] != user_id:
@@ -750,25 +756,18 @@ class InMemoryTranscriptStore:
                 or deletion.get("cleanup_version") != cleanup_plan.get("cleanup_version")):
             return False
         m["segments"] = {}
-        if data.get("recordings") == cleanup_plan.get("recordings"):
+        if recording_snapshot_covers(data, cleanup_plan):
             data.pop("recordings", None)
         if data.get("attributed_audio_manifest") == cleanup_plan.get("attributed_audio_manifest"):
             data.pop("attributed_audio_manifest", None)
         for key in ("processed", "notes", "share_grants", "transcript_viewers"):
             data.pop(key, None)
-        data["artifact_deletion"] = {
-            "state": "completed",
-            "completed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "scope": "primary_transcript_and_recording_storage",
-            "backup_residuals": "expire_under_deployment_retention_policy",
-            "cleanup_version": cleanup_plan["cleanup_version"],
-        }
+        data["artifact_deletion"] = whole_deletion_mark("completed", deletion)
         m["data"] = data
         if self._redis is not None:
-            await self._redis.delete(
-                f"meeting:{meeting_id}:segments", f"proc:meeting:{meeting_id}"
-            )
-            await self._redis.srem("active_meetings", str(meeting_id))
+            from .db_writer import discard_meeting_cache
+
+            await discard_meeting_cache(self._redis, meeting_id)
         return True
 
     def _row_or_placeholder(self, meeting_id) -> dict:
@@ -812,10 +811,15 @@ class InMemoryTranscriptStore:
         for sid in ids:
             segs.pop(sid, None)
 
-    async def upsert_segments(self, meeting_id, segments) -> None:
+    async def artifacts_removed(self, meeting_id: int) -> bool:
+        return meeting_artifacts_removed(self._meetings.get(meeting_id, {}).get("data") or {})
+
+    async def upsert_segments(self, meeting_id, segments) -> Optional[bool]:
         """The db-writer's durable sink (the dict stands in for the ``transcriptions`` table):
         upsert by ``segment_id`` — idempotent, a re-flush updates in place."""
         m = self._row_or_placeholder(meeting_id)
+        if meeting_artifacts_removed(m["data"]):
+            return False
         for seg in segments:
             sid = seg.get("segment_id")
             if sid:
@@ -832,34 +836,14 @@ class InMemoryTranscriptStore:
 
     async def merge_processed_view(
         self, meeting_id, *, view_id, kind, notes, source_cursor, params=None,
-    ) -> None:
+    ) -> Optional[bool]:
         """Persist drained copilot notes into ``data['processed']['views']`` — the SAME pure
         upsert the SqlAlchemy store commits (the versioned multi-view shape, merged by note id)."""
         from .adapters import _upsert_processed_view
 
         m = self._row_or_placeholder(meeting_id)
-        m["data"] = _upsert_processed_view(
-            m["data"], view_id=view_id, kind=kind, notes=notes,
-            source_cursor=source_cursor, params=params,
-        )
-
-    async def processed_view_cursor(self, meeting_id, view_id) -> Optional[str]:
-        from .adapters import _find_processed_view
-
-        m = self._meetings.get(meeting_id)
-        if not m:
-            return None
-        view = _find_processed_view(m["data"], view_id)
-        return view.get("source_cursor") if view else None
-
-    async def merge_processed_view(
-        self, meeting_id, *, view_id, kind, notes, source_cursor, params=None,
-    ) -> None:
-        """Persist drained copilot notes into ``data['processed']['views']`` — the SAME pure
-        upsert the SqlAlchemy store commits (the versioned multi-view shape, merged by note id)."""
-        from .adapters import _upsert_processed_view
-
-        m = self._row_or_placeholder(meeting_id)
+        if meeting_artifacts_removed(m["data"]):
+            return False
         m["data"] = _upsert_processed_view(
             m["data"], view_id=view_id, kind=kind, notes=notes,
             source_cursor=source_cursor, params=params,

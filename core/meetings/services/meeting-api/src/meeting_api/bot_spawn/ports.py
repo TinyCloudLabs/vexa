@@ -19,6 +19,17 @@ from datetime import datetime, timezone
 from typing import Any, Optional, Protocol, runtime_checkable
 
 
+def _authority_write_allowed(status: str, data: dict) -> bool:
+    from ..recordings.deletion import whole_deletion
+
+    mark = data.get("artifact_deletion")
+    if whole_deletion(mark):
+        return False
+    if isinstance(mark, dict) and "legacy_recording" in mark and mark.get("intent") != "meeting":
+        return True
+    return status in ("active", "needs_help", "stopping")
+
+
 @runtime_checkable
 class MeetingRepo(Protocol):
     """The DB side of ``POST /bots``: dedup, insert, eager session, container write-back.
