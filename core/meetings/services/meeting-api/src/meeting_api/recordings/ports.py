@@ -70,8 +70,8 @@ class RecordingRepo(Protocol):
         ``connectionId``), or ``None`` when no session exists yet (upload before spawn)."""
         ...
 
-    async def get_recordings(self, meeting_id: int) -> list[dict]:
-        """The current ``meeting.data['recordings']`` list (under the same read the writer locks)."""
+    async def get_recordings(self, meeting_id: int, *, for_write: bool = False) -> list[dict]:
+        """The current recordings; for a write, refuse a meeting marked for deletion."""
         ...
 
     async def put_recordings(self, meeting_id: int, recordings: list[dict]) -> None:

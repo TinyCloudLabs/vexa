@@ -599,7 +599,8 @@ def build_router(
 
             recordings = list(plan.get("recordings") or [])
             attributed_manifest = plan.get("attributed_audio_manifest")
-            if (recordings or attributed_manifest) and artifact_object_deleter is None:
+            object_keys = plan.get("object_keys")
+            if (recordings or attributed_manifest or object_keys) and artifact_object_deleter is None:
                 raise HTTPException(status_code=503, detail="Artifact storage deletion unavailable")
             deleted_objects = 0
             for recording in recordings:
@@ -611,6 +612,8 @@ def build_router(
                     "attributed_audio_manifest": attributed_manifest,
                     "user_id": user_id, "meeting_id": meeting_id,
                 }))
+            if object_keys:
+                deleted_objects += len(await artifact_object_deleter({"object_keys": object_keys}))
 
             finalized = await store.finalize_completed_artifact_deletion(user_id, meeting_id, plan)
             if finalized is None:

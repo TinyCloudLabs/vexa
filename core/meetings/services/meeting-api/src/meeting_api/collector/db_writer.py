@@ -241,6 +241,12 @@ def _parse_updated_at(raw: Optional[str]) -> Optional[datetime]:
         return None
 
 
+async def discard_meeting_cache(redis_c, meeting_id: int) -> None:
+    await redis_c.delete(segments_hash_key(meeting_id), proc_stream_key(meeting_id), f"tc:meeting:{meeting_id}")
+    await redis_c.srem(ACTIVE_MEETINGS_KEY, str(meeting_id))
+    await redis_c.zrem(PROC_PENDING_KEY, str(meeting_id))
+
+
 async def flush_meeting_segments(
     redis_c,
     sink,
@@ -289,7 +295,7 @@ async def flush_meeting_segments(
         # re-arms the TTL), so a sink outage longer than the TTL would expire the tail unflushed
         # (#53 review, vector 2).
         try:
-            await sink.upsert_segments(meeting_id, batch)
+            written = await sink.upsert_segments(meeting_id, batch)
         except Exception:
             import os as _os
             try:
@@ -297,6 +303,9 @@ async def flush_meeting_segments(
             except Exception:  # noqa: BLE001 — best-effort re-arm; the original error matters more
                 pass
             raise
+        if written is False:
+            await discard_meeting_cache(redis_c, meeting_id)
+            return 0
     if done_fields:
         await redis_c.hdel(hash_key, *done_fields)
     remaining = await redis_c.hlen(hash_key)
@@ -351,11 +360,14 @@ async def flush_meeting_processed(redis_c, sink, meeting_id: int) -> int:
         if isinstance(note, dict):
             notes.append(note)
     if notes or last_id != cursor:
-        await merge(
+        written = await merge(
             meeting_id,
             view_id=PROC_VIEW_ID, kind=PROC_VIEW_KIND,
             notes=notes, source_cursor=last_id, params=params,
         )
+        if written is False:
+            await discard_meeting_cache(redis_c, meeting_id)
+            return 0
     return len(notes)
 
 
@@ -478,12 +490,18 @@ async def finalize_meeting(redis_c, sink, meeting_id: int) -> int:
     AFTER session_end (ADR 0027). Unless the ``view_end`` marker is already drained-through, the
     meeting PARKS in ``processed_pending``; ``db_writer_tick`` keeps re-draining it until the
     marker (or the bounded deadline). Never processed ⇒ the deadline simply expires the parking."""
+    removed = getattr(sink, "artifacts_removed", None)
+    if removed is not None and await removed(meeting_id):
+        await discard_meeting_cache(redis_c, meeting_id)
+        return 0
     stored = await flush_meeting_segments(redis_c, sink, meeting_id, immutability_threshold=0)
     await flush_meeting_processed(redis_c, sink, meeting_id)
     if not await _processed_complete(redis_c, sink, meeting_id):
         try:
             deadline = datetime.now(timezone.utc).timestamp() + PROC_PENDING_GRACE_SEC
             await redis_c.zadd(PROC_PENDING_KEY, {str(meeting_id): deadline})
+            if removed is not None and await removed(meeting_id):
+                await discard_meeting_cache(redis_c, meeting_id)
         except Exception:  # noqa: BLE001 — parking is the safety net, never fail the finalize
             log.error("could not park meeting %s for the pending processed re-drain", meeting_id)
     return stored

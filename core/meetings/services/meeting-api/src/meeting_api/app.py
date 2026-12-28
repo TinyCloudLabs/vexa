@@ -289,8 +289,10 @@ def create_app(
         storage = _recordings_fakes().InMemoryStorage()
 
     async def _delete_recording_objects(recording: dict) -> list[str]:
-        from .recordings.deletion import delete_attributed_objects, delete_recording_objects
+        from .recordings.deletion import delete_attributed_objects, delete_object_keys, delete_recording_objects
 
+        if "object_keys" in recording:
+            return await delete_object_keys(storage, recording["object_keys"])
         if "attributed_audio_manifest" in recording:
             return await delete_attributed_objects(
                 storage, recording["attributed_audio_manifest"],
@@ -585,34 +587,26 @@ def _mount_lifecycle(
             try:
                 finalized_segments = await transcript_finalizer(terminal_meeting_id)
                 if isinstance(finalized_segments, int) and finalized_segments >= 0:
-                    rec_data = rec.data
-                    rec_data["segments_captured"] = finalized_segments
-                    updated_row = await meeting_repo.update_meeting_status(
+                    meeting_row = await meeting_repo.update_meeting_status(
                         session_uid=rec.connection_id,
                         status=rec.status.value,
                         completion_reason=(
                             rec.completion_reason.value if rec.completion_reason else None
                         ),
                         failure_stage=rec.failure_stage.value if rec.failure_stage else None,
-                        data=rec_data,
+                        data={"segments_captured": finalized_segments},
                     )
-                    if isinstance(updated_row, dict):
-                        meeting_row = updated_row
             except Exception as e:  # noqa: BLE001 — the db-writer loop is the retry path
-                rec_data = rec.data
-                rec_data["transcript_finalize_failed"] = True
                 try:
-                    updated_row = await meeting_repo.update_meeting_status(
+                    meeting_row = await meeting_repo.update_meeting_status(
                         session_uid=rec.connection_id,
                         status=rec.status.value,
                         completion_reason=(
                             rec.completion_reason.value if rec.completion_reason else None
                         ),
                         failure_stage=rec.failure_stage.value if rec.failure_stage else None,
-                        data=rec_data,
+                        data={"transcript_finalize_failed": True},
                     )
-                    if isinstance(updated_row, dict):
-                        meeting_row = updated_row
                 except Exception:  # noqa: BLE001 — original finalization failure is the signal
                     pass
                 log_event(
@@ -621,29 +615,23 @@ def _mount_lifecycle(
                     fields={"error_type": type(e).__name__},
                 )
         if terminal_advanced and isinstance(meeting_row, dict):
-            data = dict(meeting_row.get("data") or {})
-            provenance = build_service_provenance({**meeting_row, "data": data})
+            provenance = build_service_provenance(meeting_row)
             if provenance is not None:
-                data["service_provenance"] = provenance
-                # The event projection can truthfully carry the producer facts even if this
-                # best-effort persistence attempt fails, matching the callback's established
-                # availability contract. The next reconciliation pass owns that exception.
-                projection_row = {**meeting_row, "data": data}
                 try:
-                    updated_row = await meeting_repo.update_meeting_status(
+                    meeting_row = await meeting_repo.update_meeting_status(
                         session_uid=rec.connection_id,
                         status=rec.status.value,
                         completion_reason=(
                             rec.completion_reason.value if rec.completion_reason else None
                         ),
                         failure_stage=rec.failure_stage.value if rec.failure_stage else None,
-                        data=data,
-                    )
-                    meeting_row = (
-                        updated_row if isinstance(updated_row, dict) else projection_row
+                        data={"service_provenance": provenance},
                     )
                 except Exception as e:  # noqa: BLE001 — callback availability is pre-existing
-                    meeting_row = projection_row
+                    meeting_row = {
+                        **meeting_row,
+                        "data": {**(meeting_row.get("data") or {}), "service_provenance": provenance},
+                    }
                     log_event(
                         "service_provenance_persist_failed",
                         audience="system",

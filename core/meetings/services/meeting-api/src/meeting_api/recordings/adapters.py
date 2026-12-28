@@ -294,11 +294,20 @@ class SqlAlchemyRecordingRepo:
             await db.execute(select(Meeting).where(Meeting.id == meeting_id).with_for_update())
         ).scalars().first()
 
-    async def get_recordings(self, meeting_id):
+    async def get_recordings(self, meeting_id, *, for_write=False):
+        from sqlalchemy import select
+
+        from ..sessions.models import Meeting
+        from .deletion import RecordingRemoved, whole_deletion
+
         async with self._session_factory() as db:
-            m = await self._meeting(db, meeting_id)
-            data = m.data if isinstance(m.data, dict) else {}
-            return list(data.get("recordings", []))
+            recordings, mark = (await db.execute(
+                select(Meeting.data["recordings"], Meeting.data["artifact_deletion"])
+                .where(Meeting.id == meeting_id).with_for_update()
+            )).one()
+            if for_write and whole_deletion(mark):
+                raise RecordingRemoved
+            return recordings or []
 
     async def put_recordings(self, meeting_id, recordings):
         from sqlalchemy.orm.attributes import flag_modified
@@ -318,8 +327,12 @@ class SqlAlchemyRecordingRepo:
         from sqlalchemy.orm.attributes import flag_modified
 
         async with self._session_factory() as db:
+            from .deletion import RecordingRemoved, meeting_artifacts_removed
+
             m = await self._meeting(db, meeting_id)  # SELECT … FOR UPDATE
             data = dict(m.data) if isinstance(m.data, dict) else {}
+            if meeting_artifacts_removed(data):
+                raise RecordingRemoved
             recordings = list(data.get("recordings", []))
             new_recordings, result = mutator(recordings)
             data["recordings"] = list(new_recordings)

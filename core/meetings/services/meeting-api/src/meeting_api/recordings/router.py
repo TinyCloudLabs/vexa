@@ -19,7 +19,7 @@ from fastapi import APIRouter, File, Form, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from .ports import RecordingRepo, Storage
-from .deletion import MeetingNotTerminal, delete_owned_recording
+from .deletion import MeetingNotTerminal, RecordingRemoved, delete_owned_recording
 from .service import (
     SIGNAL_MEDIA_TYPE,
     InvalidSignalTape,
@@ -263,6 +263,8 @@ def build_router(
                     session_uid=session_uid, data=await file.read(),
                     part=part, media_format=media_format,
                 )
+            except RecordingRemoved:
+                return Response(status_code=204)
             except InvalidSignalTape as e:
                 raise HTTPException(status_code=422, detail=str(e))
             except SessionNotFound as e:
@@ -297,6 +299,9 @@ def build_router(
                 chunk_seq=chunk_seq, is_final=is_final,
                 duration_seconds=duration_seconds, sample_rate=sample_rate,
             )
+        except RecordingRemoved:
+            # The bot retries non-2xx chunk responses. A removed recording needs no retry.
+            return Response(status_code=204)
         except SessionNotFound as e:
             raise HTTPException(status_code=404, detail=str(e))
         except HTTPException as exc:
@@ -558,10 +563,12 @@ def build_router(
         # mid-recording read impossible to freeze at the retrieval boundary too. (A prior guard that
         # skipped finalize once storage_path already named the master key was the second freeze door:
         # after a mid-meeting /master it never re-assembled, serving the stale partial forever.)
-        await finalize_master(
+        master_key = await finalize_master(
             repo, storage, meeting_id=rec["meeting_id"], recording_id=recording_id,
             media_type=mf.get("type", type),
         )
+        if master_key is None:
+            raise HTTPException(status_code=404, detail="No such media file to finalize")
         recs = await repo.list_meeting_recordings(user_id)
         rec = next((r for r in recs if r.get("id") == recording_id), rec)
         mf = next(

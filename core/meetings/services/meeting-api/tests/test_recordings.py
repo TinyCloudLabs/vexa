@@ -586,7 +586,9 @@ def test_late_ack_cleanup_failure_retains_ledger_until_legacy_delete_retries_it(
         async def upload(self, key, data, content_type=None):
             await super().upload(key, data, content_type=content_type)
             if key.startswith("attributed-audio/"):
-                repo._meetings[MEETING_ID].setdefault("data", {})["artifact_deletion"] = {"state": "pending"}
+                repo._meetings[MEETING_ID].setdefault("data", {})["artifact_deletion"] = {
+                    "state": "pending", "legacy_recording": {"id": record["recording_id"]},
+                }
 
         async def delete(self, key):
             if self.fail_cleanup and key.startswith("attributed-audio/"):

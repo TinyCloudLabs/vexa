@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ..lifecycle.machine import dominant_completion_reason
+from ..recordings.deletion import meeting_artifacts_removed
 from .ports import (
     DuplicateMeeting,
     MaxBotsExceeded,
@@ -27,6 +28,7 @@ from .ports import (
     SpawnFailed,
     WorkloadUnknown,
     _archive_completion,
+    _authority_write_allowed,
     _stopped_reopen_detail,
     reconcile_grace_for_status,
 )
@@ -205,7 +207,7 @@ class InMemoryMeetingRepo:
 
     async def merge_meeting_data(self, meeting_id, patch) -> None:
         m = self._meetings.get(meeting_id)
-        if m is None:
+        if m is None or meeting_artifacts_removed(m["data"]):
             return
         for k, v in patch.items():
             if v is None:
@@ -261,7 +263,7 @@ class InMemoryMeetingRepo:
         completion_reason="start_failed", data=None,
     ) -> Optional[dict]:
         row = self._meetings.get(meeting_id)
-        if row is None:
+        if row is None or meeting_artifacts_removed(row["data"]):
             return None
         row["status"] = "failed"
         row["data"].update(dict(data or {}))
@@ -315,7 +317,7 @@ class InMemoryMeetingRepo:
         if sess is None:
             return  # unknown session — no-op (mirrors the SQL adapter)
         row = self._meetings.get(sess["meeting_id"])
-        if row is None:
+        if row is None or meeting_artifacts_removed(row["data"]):
             return
         row["status"] = status
         if completion_reason is not None:
@@ -354,9 +356,9 @@ class InMemoryMeetingRepo:
         decision,
     ) -> bool:
         row = self._meetings.get(meeting_id)
-        if row is None:
+        if row is None or not _authority_write_allowed(row["status"], row["data"]):
             return False
-        metadata = row.get("data", {}).get("service_authority")
+        metadata = row["data"].get("service_authority")
         if (
             not isinstance(metadata, dict)
             or metadata.get("service_identity")
@@ -420,11 +422,9 @@ class InMemoryMeetingRepo:
         from datetime import datetime, timezone
 
         row = self._meetings.get(meeting_id)
-        metadata = (
-            row.get("data", {}).get("service_authority")
-            if row is not None
-            else None
-        )
+        if row is None or not _authority_write_allowed(row["status"], row["data"]):
+            return None
+        metadata = row["data"].get("service_authority")
         if (
             not isinstance(metadata, dict)
             or metadata.get("enforced") is not True
@@ -461,11 +461,9 @@ class InMemoryMeetingRepo:
         claim_id,
     ) -> bool:
         row = self._meetings.get(meeting_id)
-        metadata = (
-            row.get("data", {}).get("service_authority")
-            if row is not None
-            else None
-        )
+        if row is None or not _authority_write_allowed(row["status"], row["data"]):
+            return False
+        metadata = row["data"].get("service_authority")
         if (
             not isinstance(metadata, dict)
             or metadata.get("decision_id") != decision_id

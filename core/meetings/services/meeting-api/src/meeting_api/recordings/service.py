@@ -15,11 +15,13 @@ golden-locked — this module only orchestrates the IO + the JSONB bookkeeping a
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from ..obs import log_event
 from ..recording_codec import build_recording_master
+from .deletion import RecordingRemoved, discard_late_object
 from .jsonb import (
     SIGNAL_TAPE_PARTS,
     SIGNAL_TAPE_PART_FORMATS,
@@ -54,6 +56,22 @@ class SessionNotFound(Exception):
 
 class InvalidSignalTape(Exception):
     """A tape upload named a part or format we do not accept → 422 (never a silent store)."""
+
+
+@asynccontextmanager
+async def _write_object(repo, storage, meeting_id, key, data, media_format):
+    """Write outside the row lock; the caller acknowledges under the deletion fence."""
+    try:
+        try:
+            await storage.upload(key, data, content_type=_content_type(media_format))
+        except Exception:
+            # A failed PUT can still have written the key. Only undo it if deletion won.
+            await repo.get_recordings(meeting_id, for_write=True)
+            raise
+        yield
+    except RecordingRemoved:
+        await discard_late_object(repo, storage, meeting_id, key)
+        raise
 
 
 async def upload_chunk(
@@ -91,7 +109,7 @@ async def upload_chunk(
     owner = await repo.owner_of(meeting_id)
 
     # Find / start the bot recording for this session.
-    recordings = await repo.get_recordings(meeting_id)
+    recordings = await repo.get_recordings(meeting_id, for_write=True)
     existing_rec = next(
         (r for r in recordings if r.get("session_uid") == session_uid and r.get("source") == "bot"),
         None,
@@ -103,7 +121,6 @@ async def upload_chunk(
         user_id=owner or 0, recording_id=recording_id, session_uid=session_uid,
         media_type=media_type, media_format=media_format, chunk_seq=chunk_seq,
     )
-    await storage.upload(key, data, content_type=_content_type(media_format))
 
     # G3 — fold the chunk into the JSONB ATOMICALLY: the mutator reads the LIVE recordings under one
     # row lock and folds cumulatively, so a concurrent chunk/finalize can't clobber it (the old
@@ -124,7 +141,8 @@ async def upload_chunk(
         others = [r for r in recs if r.get("id") != rid]
         return others + [payload], (payload, transitioned_)
 
-    rec_payload, transitioned = await repo.mutate_recordings(meeting_id, _fold)
+    async with _write_object(repo, storage, meeting_id, key, data, media_format):
+        rec_payload, transitioned = await repo.mutate_recordings(meeting_id, _fold)
     recording_id = rec_payload["id"]
 
     media_file = next((mf for mf in rec_payload["media_files"] if mf["type"] == media_type), {})
@@ -197,7 +215,9 @@ async def upload_signal_tape(
     owner = await repo.owner_of(meeting_id)
     key = signal_tape_key(user_id=owner or 0, meeting_id=meeting_id, session_uid=session_uid,
                           part=part, media_format=media_format)
-    await storage.upload(key, data, content_type=_content_type(media_format))
+    await repo.get_recordings(meeting_id, for_write=True)
+    async with _write_object(repo, storage, meeting_id, key, data, media_format):
+        await repo.get_recordings(meeting_id, for_write=True)
     log_event(
         "signal_tape_stored", audience="operator", span="recordings.signal",
         meeting_id=str(meeting_id),
@@ -226,7 +246,10 @@ async def finalize_master(
     master frozen by a pre-fix stack on its next read. The freeze is impossible to reintroduce
     silently: the assembled-chunk-count is recorded and compared, and a rebuild-on-growth is logged.
     """
-    recordings = await repo.get_recordings(meeting_id)
+    try:
+        recordings = await repo.get_recordings(meeting_id, for_write=True)
+    except RecordingRemoved:
+        return None
     rec = next((r for r in recordings if r.get("id") == recording_id), None)
     if rec is None:
         return None
@@ -261,19 +284,15 @@ async def finalize_master(
     # or the chunk count changed since the master was last assembled. With zero chunk objects we never
     # rebuild — an existing master is served as-is rather than assembled from nothing.
     rebuild = listed_count > 0 and ((not master_exists) or assembled_count != listed_count)
-    if rebuild:
-        if master_exists and assembled_count is not None and listed_count > assembled_count:
-            # A prior (partial) master is being superseded by chunks that arrived after it — the exact
-            # #768 unfreeze. Log it so a re-freeze regression is noisy rather than silent.
-            log_event(
-                "recording_master_reassembled", audience="operator", span="recordings.finalize",
-                meeting_id=str(meeting_id),
-                fields={"recording_id": recording_id, "media_type": media_type,
-                        "prior_assembled_count": assembled_count, "new_count": listed_count},
-            )
-        chunks = [await storage.get(k) for k in keys]
-        master_bytes = build_recording_master(chunks, media_format)
-        await storage.upload(master_key, master_bytes, content_type=_content_type(media_format))
+    if rebuild and master_exists and assembled_count is not None and listed_count > assembled_count:
+        # A prior (partial) master is being superseded by chunks that arrived after it — the exact
+        # #768 unfreeze. Log it so a re-freeze regression is noisy rather than silent.
+        log_event(
+            "recording_master_reassembled", audience="operator", span="recordings.finalize",
+            meeting_id=str(meeting_id),
+            fields={"recording_id": recording_id, "media_type": media_type,
+                    "prior_assembled_count": assembled_count, "new_count": listed_count},
+        )
 
     # G3 — stamp the media-file finalized ATOMICALLY (read→modify→write under one row lock), so a late
     # concurrent chunk upload can't clobber the finalized master pointer (the master bytes are already
@@ -300,7 +319,16 @@ async def finalize_master(
         others = [x for x in recs if x.get("id") != recording_id]
         return others + [r], master_key
 
-    return await repo.mutate_recordings(meeting_id, _stamp)
+    try:
+        if rebuild:
+            chunks = [await storage.get(k) for k in keys]
+            master_bytes = build_recording_master(chunks, media_format)
+            await repo.get_recordings(meeting_id, for_write=True)
+            async with _write_object(repo, storage, meeting_id, master_key, master_bytes, media_format):
+                return await repo.mutate_recordings(meeting_id, _stamp)
+        return await repo.mutate_recordings(meeting_id, _stamp)
+    except RecordingRemoved:
+        return None
 
 
 def _verify_meeting_token(token: str, *, secret: Optional[str] = None) -> dict[str, Any]:

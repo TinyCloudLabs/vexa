@@ -87,8 +87,13 @@ class InMemoryRecordingRepo:
         mid = self._sessions.get(session_uid)
         return {"meeting_id": mid, "session_uid": session_uid} if mid is not None else None
 
-    async def get_recordings(self, meeting_id: int) -> list[dict]:
-        return list(self._meetings.get(meeting_id, {}).get("recordings", []))
+    async def get_recordings(self, meeting_id: int, *, for_write=False) -> list[dict]:
+        from .deletion import RecordingRemoved, meeting_artifacts_removed
+
+        meeting = self._meetings.get(meeting_id, {})
+        if for_write and meeting_artifacts_removed(meeting.get("data") or {}):
+            raise RecordingRemoved
+        return list(meeting.get("recordings", []))
 
     async def put_recordings(self, meeting_id: int, recordings: list[dict]) -> None:
         self._meetings.setdefault(meeting_id, {"user_id": None, "recordings": []})
@@ -98,7 +103,12 @@ class InMemoryRecordingRepo:
         # Read the LIVE list, apply, write back — synchronously (no await), so it is atomic within the
         # event loop (mirrors the SQL adapter's row-locked read→modify→write; G3).
         self._meetings.setdefault(meeting_id, {"user_id": None, "recordings": []})
-        recordings = list(self._meetings[meeting_id].get("recordings", []))
+        from .deletion import RecordingRemoved, meeting_artifacts_removed
+
+        meeting = self._meetings[meeting_id]
+        if meeting_artifacts_removed(meeting.get("data") or {}):
+            raise RecordingRemoved
+        recordings = list(meeting.get("recordings", []))
         new_recordings, result = mutator(recordings)
         self._meetings[meeting_id]["recordings"] = list(new_recordings)
         return result
